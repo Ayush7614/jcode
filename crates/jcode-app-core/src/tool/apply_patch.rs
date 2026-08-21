@@ -92,7 +92,13 @@ impl Tool for ApplyPatchTool {
         for hunk in &hunks {
             match hunk {
                 PatchHunk::AddFile { path, contents } => {
-                    let resolved = ctx.resolve_path(Path::new(path));
+                    let resolved = match ctx.resolve_path_contained(Path::new(path)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            results.push(format!("✗ {}: refused — {}", path, e));
+                            continue;
+                        }
+                    };
                     if let Some(parent) = resolved.parent() {
                         tokio::fs::create_dir_all(parent).await?;
                     }
@@ -114,22 +120,13 @@ impl Tool for ApplyPatchTool {
                     }
                 }
                 PatchHunk::DeleteFile { path } => {
-                    let resolved = ctx.resolve_path(Path::new(path));
-                    // `resolve_path` passes absolute paths through unchanged, so
-                    // a patch can name any file on disk. The bash gate does not
-                    // cover this path, so apply the same absolute deny here
-                    // (#604). Only the catastrophic tier: ordinary file deletes
-                    // are this tool's normal job.
-                    let risk_ctx =
-                        jcode_command_risk::RiskContext::from_env(ctx.working_dir.clone());
-                    if jcode_command_risk::is_catastrophic_target(&resolved, &risk_ctx) {
-                        results.push(format!(
-                            "✗ {}: refused, this path is protected and must never \
-                             be deleted by an agent",
-                            path
-                        ));
-                        continue;
-                    }
+                    let resolved = match ctx.resolve_path_contained(Path::new(path)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            results.push(format!("✗ {}: refused — {}", path, e));
+                            continue;
+                        }
+                    };
                     let old_contents = tokio::fs::read_to_string(&resolved)
                         .await
                         .unwrap_or_default();
@@ -158,12 +155,24 @@ impl Tool for ApplyPatchTool {
                     move_to,
                     chunks,
                 } => {
-                    let resolved = ctx.resolve_path(Path::new(path));
+                    let resolved = match ctx.resolve_path_contained(Path::new(path)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            results.push(format!("✗ {}: {}", path, e));
+                            continue;
+                        }
+                    };
                     match apply_update_chunks(&resolved, chunks).await {
                         Ok((old_contents, new_contents)) => {
                             let diff = generate_diff_summary(&old_contents, &new_contents);
                             if let Some(dest) = move_to {
-                                let dest_resolved = ctx.resolve_path(Path::new(dest));
+                                let dest_resolved = match ctx.resolve_path_contained(Path::new(dest)) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        results.push(format!("✗ {}: move to '{}' refused — {}", path, dest, e));
+                                        continue;
+                                    }
+                                };
                                 if let Some(parent) = dest_resolved.parent() {
                                     tokio::fs::create_dir_all(parent).await?;
                                 }

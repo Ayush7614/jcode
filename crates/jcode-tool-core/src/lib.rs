@@ -138,6 +138,56 @@ impl ToolContext {
             path.to_path_buf()
         }
     }
+
+    /// Resolve `path` against `working_dir` and ensure the result stays inside
+    /// the working directory when one is set. Lexically normalizes `.` and `..`
+    /// before checking, so `../../etc/passwd` or an absolute `/etc/passwd`
+    /// outside the workspace is rejected. When `working_dir` is `None` no
+    /// containment check is applied — callers that need a sandbox should still
+    /// apply `is_catastrophic_target` separately.
+    pub fn resolve_path_contained(&self, path: &Path) -> anyhow::Result<PathBuf> {
+        let resolved = self.resolve_path(path);
+        if let Some(ref base) = self.working_dir {
+            let normalized_base = lexical_normalize(base);
+            let normalized_resolved = lexical_normalize(&resolved);
+            if !normalized_resolved.starts_with(&normalized_base) {
+                anyhow::bail!(
+                    "path '{}' escapes working directory '{}'",
+                    path.display(),
+                    base.display()
+                );
+            }
+            // Catastrophic targeted deny — e.g. `~/.ssh` even when it lives
+            // inside a home-directory workspace.
+            let risk_ctx =
+                jcode_command_risk::RiskContext::from_env(self.working_dir.clone());
+            if jcode_command_risk::is_catastrophic_target(&normalized_resolved, &risk_ctx) {
+                anyhow::bail!(
+                    "refusing catastrophic target '{}' (protected path)",
+                    path.display()
+                );
+            }
+        }
+        Ok(resolved)
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return PathBuf::from("/");
+    }
+    out
 }
 
 /// A tool that can be executed by the agent.
@@ -282,5 +332,36 @@ mod escape_hatch_tests {
         // ever diverge, the flag would be advertised but never honored, which is
         // worse than not offering it at all.
         assert_eq!(ACCEPT_LARGE_OUTPUT_KEY, "accept_large_output");
+    }
+
+    #[test]
+    fn resolve_path_contained_blocks_absolute_escape() {
+        let ctx = ToolContext {
+            session_id: "s".into(),
+            message_id: "m".into(),
+            tool_call_id: "t".into(),
+            working_dir: Some(PathBuf::from("/tmp/work")),
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: ToolExecutionMode::AgentTurn,
+        };
+        assert!(ctx.resolve_path_contained(Path::new("/etc/passwd")).is_err());
+        assert!(ctx.resolve_path_contained(Path::new("/tmp/work/sub/file.txt")).is_ok());
+        assert!(ctx.resolve_path_contained(Path::new("../../etc/passwd")).is_err());
+        assert!(ctx.resolve_path_contained(Path::new("sub/file.txt")).is_ok());
+    }
+
+    #[test]
+    fn resolve_path_contained_allows_no_working_dir() {
+        let ctx = ToolContext {
+            session_id: "s".into(),
+            message_id: "m".into(),
+            tool_call_id: "t".into(),
+            working_dir: None,
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: ToolExecutionMode::AgentTurn,
+        };
+        assert!(ctx.resolve_path_contained(Path::new("/etc/passwd")).is_ok());
     }
 }
