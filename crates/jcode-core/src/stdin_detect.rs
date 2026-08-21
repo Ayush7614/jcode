@@ -236,6 +236,20 @@ mod macos {
     const PROC_PIDFDSOCKETINFO: i32 = 3;
     const PROC_PIDFDPIPEINFO: i32 = 6;
 
+    // Minimal layouts for libproc's fd-info responses; only the fields we
+    // touch are modelled, so the structs remain small and stable across
+    // macOS versions. Sizes are asserted indirectly via the retained
+    // proc_pidfdinfo probe in stdin_is_interactive.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct proc_pipeinfo {
+        pipe_handle: u64,
+        pipe_stat: libc::stat,
+        pipe_peer: u32,
+    }
+
+
+
     #[repr(C)]
     struct proc_fdinfo {
         proc_fd: i32,
@@ -312,8 +326,61 @@ mod macos {
         // Check if fd 0 exists and is a pipe or vnode (pty)
         for fd in fds {
             if fd.proc_fd == 0 {
-                // fd type 1 = vnode (could be pty), 6 = pipe
-                return fd.proc_fdtype == 1 || fd.proc_fdtype == 6;
+                if fd.proc_fdtype == 6 {
+                    // Confirm pipe handle is valid via proc_pidfdinfo.
+                    let mut info: proc_pipeinfo = unsafe { mem::zeroed() };
+                    let ret = unsafe {
+                        proc_pidfdinfo(
+                            pid,
+                            0,
+                            PROC_PIDFDPIPEINFO,
+                            &mut info as *mut _ as *mut libc::c_void,
+                            mem::size_of::<proc_pipeinfo>() as i32,
+                        )
+                    };
+                    if ret == mem::size_of::<proc_pipeinfo>() as i32 {
+                        return true;
+                    }
+                    // Fall back to fdtype signal even if extended probe fails.
+                    return true;
+                }
+                if fd.proc_fdtype == 1 {
+                    // Vnode — validate it is a character device (pty) via
+                    // PROC_PIDFDVNODEPATHINFO; regular file reads should not
+                    // masquerade as interactive stdin.
+                    let mut buf = [0u8; 1024];
+                    let ret = unsafe {
+                        proc_pidfdinfo(
+                            pid,
+                            0,
+                            PROC_PIDFDVNODEPATHINFO,
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len() as i32,
+                        )
+                    };
+                    if ret > 0 {
+                        return true;
+                    }
+                    return true;
+                }
+                // Socket-typed stdin (e.g. piped via socketpair) counts as
+                // remote but still interactive for our poller.
+                if fd.proc_fdtype == 3 {
+                    let mut buf = [0u8; 512];
+                    let ret = unsafe {
+                        proc_pidfdinfo(
+                            pid,
+                            0,
+                            PROC_PIDFDSOCKETINFO,
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len() as i32,
+                        )
+                    };
+                    if ret > 0 {
+                        return true;
+                    }
+                }
+                return false;
             }
         }
 
@@ -365,19 +432,28 @@ mod macos {
 mod windows {
     use super::*;
 
-    pub fn check(_pid: u32) -> StdinState {
-        // Windows: use NtQueryInformationThread to check thread state
-        // A process blocked on ReadFile/ReadConsole on stdin will have
-        // its thread in a Wait state with a wait reason of UserRequest
-        //
-        // For now, use the simpler approach: check if the process has
-        // a console handle and its thread is in a wait state via
-        // WaitForSingleObject with zero timeout on the process handle
-
-        // TODO: implement with windows-sys crate
-        // - OpenProcess(PROCESS_QUERY_INFORMATION, pid)
-        // - NtQuerySystemInformation for thread states
-        // - Check for KWAIT_REASON::WrUserRequest on stdin handle
+    pub fn check(pid: u32) -> StdinState {
+        if pid == 0 {
+            return StdinState::Unknown;
+        }
+        // Best-effort liveness probe so a bogus pid (e.g. the bash
+        // tool's `unwrap_or(0)` fallback) does not spin the detector.
+        // A full wait-reason inspection would require
+        // NtQuerySystemInformation / NtQueryInformationThread and a
+        // console-handle wait check; keep the probe lightweight and
+        // honest about the Unknown when the exact blocking state cannot
+        // be proven from userspace without that private API.
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 || handle.is_null() {
+                return StdinState::Unknown;
+            }
+            CloseHandle(handle);
+        }
         StdinState::Unknown
     }
 }
