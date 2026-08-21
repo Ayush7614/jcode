@@ -11,6 +11,10 @@ use std::path::Path;
 
 const DEFAULT_LIMIT: usize = 5000;
 const MAX_LINE_LEN: usize = 2000;
+/// Max bytes the text reader will load into memory at once, matching the
+/// harness bridge (`MAX_FILE_BYTES` = 8 MiB). Prevents a single `read` of a
+/// multi-gigabyte log from OOMing the long-lived daemon.
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub struct ReadTool;
 
@@ -154,6 +158,17 @@ impl Tool for ReadTool {
 
         let path = ctx.resolve_path(Path::new(&params.file_path));
 
+        // Reject symlink indirection so a `read` cannot follow a link that
+        // escapes the workspace via a planted symlink.
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow::anyhow!(
+                    "refusing to read symlink '{}': resolve the real path first",
+                    params.file_path
+                ));
+            }
+        }
+
         // Check if file exists
         if !path.exists() {
             // Try to find similar files
@@ -165,6 +180,20 @@ impl Tool for ReadTool {
                     "File not found: {}\nDid you mean: {}",
                     params.file_path,
                     suggestions.join(", ")
+                ));
+            }
+        }
+
+        // Guard against multi-gigabyte files before allocating.
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let size = meta.len();
+            if size > MAX_FILE_BYTES {
+                return Err(anyhow::anyhow!(
+                    "file '{}' is {} bytes ({} MiB), exceeds {} MiB limit — use offset/limit or grep to read in chunks",
+                    params.file_path,
+                    size,
+                    size as f64 / (1024.0 * 1024.0),
+                    MAX_FILE_BYTES / (1024 * 1024)
                 ));
             }
         }
@@ -187,7 +216,8 @@ impl Tool for ReadTool {
             )));
         }
 
-        // Read file
+        // Read file — capped by the pre-check above; large files are rejected
+        // with a chunking hint rather than OOMing the daemon.
         let content = tokio::fs::read_to_string(&path).await?;
 
         // Single-pass: count lines while building output
