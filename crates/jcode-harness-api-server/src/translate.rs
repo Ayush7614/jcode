@@ -353,6 +353,14 @@ impl BridgeState {
                 ]
             }
             "send_message" => {
+                let content = request["content"].as_str().unwrap_or("").trim();
+                if content.is_empty() {
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "send_message requires non-empty content",
+                    );
+                }
                 let id = self.legacy_id();
                 let no_reply = request["no_reply"].as_bool().unwrap_or(false);
                 if no_reply {
@@ -363,7 +371,7 @@ impl BridgeState {
                 let mut message = json!({
                     "type": "message",
                     "id": id,
-                    "content": request["content"].as_str().unwrap_or(""),
+                    "content": content,
                 });
                 if no_reply {
                     message["no_reply"] = json!(true);
@@ -415,7 +423,8 @@ impl BridgeState {
             // thing being previewed.
             "peek_session" => {
                 let session_id = request["session_id"].as_str().unwrap_or_default();
-                let limit = request["limit"].as_u64().unwrap_or(PEEK_LIMIT) as usize;
+                let limit = (request["limit"].as_u64().unwrap_or(PEEK_LIMIT) as usize)
+                    .min(MAX_FIND_LIMIT);
                 vec![Outbound::Reply(ServerFrame::reply(
                     api_id,
                     ApiEvent::History {
