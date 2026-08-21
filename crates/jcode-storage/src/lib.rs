@@ -209,6 +209,19 @@ pub fn user_home_path(relative: impl AsRef<Path>) -> Result<PathBuf> {
             relative.display()
         );
     }
+    // Reject `..` traversal and absolute components that would escape the
+    // sandboxed `external/` directory when `JCODE_HOME` is set (e.g.
+    // `../../.ssh/id_rsa` would otherwise become
+    // `$JCODE_HOME/external/../../.ssh/id_rsa` → `/tmp/.ssh/id_rsa` after
+    // lexical normalization).
+    for component in relative.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            anyhow::bail!(
+                "user_home_path rejects parent traversal, got {}",
+                relative.display()
+            );
+        }
+    }
 
     if let Ok(path) = std::env::var("JCODE_HOME") {
         return Ok(PathBuf::from(path).join("external").join(relative));
@@ -452,8 +465,12 @@ pub fn upsert_env_file_value(path: &Path, env_key: &str, value: Option<&str>) ->
     if !key_is_safe {
         anyhow::bail!("invalid environment variable name");
     }
-    if value.is_some_and(|value| value.contains(['\r', '\n'])) {
-        anyhow::bail!("environment variable value cannot contain a newline");
+    if value.is_some_and(|value| {
+        value.contains(['\r', '\n', '\0']) || value.trim() != value
+    }) {
+        anyhow::bail!(
+            "environment variable value cannot contain newline, NUL, or surrounding whitespace"
+        );
     }
 
     let existing = std::fs::read_to_string(path).unwrap_or_default();
@@ -762,9 +779,23 @@ mod env_file_tests {
         assert!(upsert_env_file_value(&path, "SAFE_KEY\nINJECTED", Some("x")).is_err());
         assert!(upsert_env_file_value(&path, "SAFE_KEY", Some("x\nINJECTED=y")).is_err());
         assert!(upsert_env_file_value(&path, "BAD=KEY", Some("x")).is_err());
+        // New: NUL and surrounding whitespace must also be rejected.
+        assert!(upsert_env_file_value(&path, "SAFE_KEY", Some("a\0b")).is_err());
+        assert!(upsert_env_file_value(&path, "SAFE_KEY", Some("  spaced  ")).is_err());
         assert_eq!(
             std::fs::read_to_string(&path).expect("unchanged env"),
             "SAFE_KEY=safe-value\n"
         );
+    }
+
+    #[test]
+    fn user_home_path_rejects_traversal() {
+        // Absolute paths are always rejected.
+        assert!(user_home_path("/etc/passwd").is_err());
+        // Parent traversal must be rejected so external/ cannot escape.
+        assert!(user_home_path("../.ssh/id_rsa").is_err());
+        assert!(user_home_path("a/../../b").is_err());
+        // Normal relative paths remain allowed.
+        assert!(user_home_path("a/b/c").is_ok());
     }
 }
